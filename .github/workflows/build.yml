@@ -1,0 +1,107 @@
+name: Build dbgcore
+
+on:
+  push:
+    paths: ['dbgcore_input.zip', '.github/workflows/build.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v5
+        with:
+          gradle-version: '8.8'
+
+      - name: Merge stages and assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          [ -f dbgcore_input.zip ] || fail "dbgcore_input.zip is missing"
+          unzip -q dbgcore_input.zip -d input
+
+          S1=$(find input -name dbgcore-stage1.zip -print -quit)
+          [ -n "$S1" ] || fail "dbgcore-stage1.zip not found"
+          unzip -q "$S1" -d stage1
+          GRADLE_FILE=$(find stage1 -name build.gradle -print -quit)
+          [ -n "$GRADLE_FILE" ] || fail "build.gradle not found in stage1"
+          cp -r "$(dirname "$GRADLE_FILE")" project
+
+          # Each Java file goes to the folder matching its package line
+          for stage in stage2_src stage3_src; do
+            DIR=$(find input -type d -name "$stage" -print -quit)
+            [ -n "$DIR" ] || fail "$stage not found"
+            while IFS= read -r f; do
+              pkg=$(sed -n 's/^[[:space:]]*package[[:space:]]\+\([A-Za-z0-9_.]\+\)[[:space:]]*;.*/\1/p' "$f" | head -n1)
+              case "$pkg" in
+                com.example.dbgcore|com.example.dbgcore.*) ;;
+                *) fail "Wrong or missing package in $f: '$pkg'" ;;
+              esac
+              dest="project/src/main/java/${pkg//.//}"
+              mkdir -p "$dest"
+              cp "$f" "$dest/"
+            done < <(find "$DIR" -name '*.java')
+          done
+
+          for c in PlayerKiCapability PlayerKiProvider ModNetwork SyncKiPacket \
+                   TransformKeyPacket ClientKiHooks KiTickHandler KiHudOverlay; do
+            [ -n "$(find project/src -name "$c.java" -print -quit)" ] || fail "Missing $c.java"
+          done
+
+          A=$(find input -type d -name assets_raw -print -quit)
+          [ -n "$A" ] || fail "assets_raw not found"
+          RES=project/src/main/resources
+          R=$RES/assets/dbgcore
+          mkdir -p "$R/textures/gui"
+          if [ -d "$A/assets" ]; then
+            cp -r "$A/assets/." "$RES/assets/"
+          elif [ -d "$A/dbgcore" ]; then
+            cp -r "$A/dbgcore/." "$R/"
+          else
+            cp -r "$A/." "$R/"
+            find "$R" -maxdepth 1 -name '*.png' -exec mv {} "$R/textures/gui/" \;
+          fi
+
+          [ -f "$R/textures/gui/ki_bar.png" ] || fail "Expected assets/dbgcore/textures/gui/ki_bar.png (lowercase)"
+          file "$R/textures/gui/ki_bar.png" | grep -q 'PNG image' || fail "ki_bar.png is not a real PNG"
+
+          # Every texture path written in the code must exist
+          { grep -rhoE '"(dbgcore:)?textures/[^"]+\.png"' project/src/main/java || true; } \
+            | tr -d '"' | sed 's/^dbgcore://' | sort -u | while read -r t; do
+              [ -f "$R/$t" ] || fail "Code uses $t but the file is not in assets"
+            done
+
+      - name: Build
+        working-directory: project
+        run: gradle build --no-daemon --stacktrace
+
+      - name: Verify jar
+        shell: bash
+        run: |
+          set -euo pipefail
+          JAR=$(find project/build/libs -name 'dbgcore-*.jar' -print -quit)
+          [ -n "$JAR" ] || { echo "::error::No jar produced"; exit 1; }
+          unzip -tq "$JAR"
+          unzip -Z1 "$JAR" > jar-list.txt
+          for e in META-INF/mods.toml pack.mcmeta \
+                   com/example/dbgcore/DbgCoreMod.class \
+                   assets/dbgcore/textures/gui/ki_bar.png; do
+            grep -qx "$e" jar-list.txt || { echo "::error::$e is not in the jar"; exit 1; }
+          done
+          ls -l "$JAR"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dbgcore-jar
+          path: project/build/libs/*.jar
+          if-no-files-found: error
